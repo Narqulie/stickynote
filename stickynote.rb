@@ -1,8 +1,8 @@
 class Stickynote < Formula
   desc "Terminal-based sticky notes board with markdown, tags, and mouse support"
   homepage "https://github.com/Narqulie/stickynote"
-  url "https://github.com/Narqulie/stickynote/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "350e7948f9faf132ed810936b085c6ebf5d8bb7fef2864e1485895d36fd37b5a"
+  url "https://github.com/Narqulie/stickynote/archive/refs/tags/v0.3.1.tar.gz"
+  sha256 "8bc933d2fe73a9b28f7418217b14619178f2b7eabf10883e92fad0c034f817eb"
   license "MIT"
 
   depends_on "rust" => :build
