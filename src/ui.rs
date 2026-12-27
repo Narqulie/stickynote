@@ -11,6 +11,10 @@ use crate::note::{
     Note, THEMES, Theme, char_idx_to_byte, char_len, color_name, parse_hex, parse_md,
 };
 
+/// Smallest terminal the card layout is drawn in.
+const MIN_W: u16 = 20;
+const MIN_H: u16 = 9;
+
 // ── Main render entry point ───────────────────────────────────────────────────
 
 /// Render the complete UI for the current application state into `frame`.
@@ -28,6 +32,12 @@ pub fn render(app: &App, frame: &mut Frame) {
     frame.render_widget(Clear, area);
     let theme = &THEMES[app.theme_idx];
 
+    // The card layout assumes a few rows and columns.
+    if w < MIN_W || h < MIN_H {
+        frame.render_widget(Paragraph::new("Window too small"), area);
+        return;
+    }
+
     // Overlay mode replaces everything.
     if app.show_overlay && app.count() > 0 && app.selected < app.count() {
         render_overlay(app, frame, theme);
@@ -44,34 +54,12 @@ pub fn render(app: &App, frame: &mut Frame) {
     let footer_h = 2u16;
     let inset_w = w.saturating_sub(2);
     let tab_h = 1u16;
-    render_tabs(app, frame, theme, inset_w);
+    render_tabs(app, frame, theme, w);
 
     // ── Content area ──────────────────────────────────────────────────────────
     let content_h = h.saturating_sub(tab_h + footer_h);
     if content_h > 0 && app.count() > 0 {
-        let note = &app.notes[app.selected];
-        let header_focused = note.editing && app.edit_focus == EditFocus::Header;
-        let tag_focused = note.editing && app.edit_focus == EditFocus::Tags;
-        let tag_suggestions: Vec<&str> = if tag_focused && !note.tag_input.is_empty() {
-            let input = note.tag_input.to_lowercase();
-            app.all_tags
-                .iter()
-                .filter(|t| t.to_lowercase().contains(&input))
-                .take(5)
-                .map(|s| s.as_str())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        render_full_note(
-            note,
-            theme,
-            header_focused,
-            tag_focused,
-            &tag_suggestions,
-            Rect::new(1, tab_h, inset_w, content_h),
-            frame,
-        );
+        render_card(app, frame, theme, Rect::new(1, tab_h, inset_w, content_h));
     }
 
     // ── Overlays ──────────────────────────────────────────────────────────────
@@ -113,52 +101,62 @@ fn tab_label(note: &Note, remaining: u16) -> String {
     }
 }
 
-/// Render a single-line tab bar showing all notes as colored tabs.
-/// The active note's tab is highlighted with the theme's selection border color.
-fn render_tabs(app: &App, frame: &mut Frame, theme: &Theme, inset_w: u16) {
-    let visible_indices = app.visible_note_indices();
-    let mut x = 1u16; // start at the inset column
+/// Tabs that fit in a terminal `width` wide, as (note index, x, label). The first
+/// tabs scroll off when needed to keep the selected one on screen.
+fn tab_layout(app: &App, width: u16) -> Vec<(usize, u16, String)> {
+    let inset_w = width.saturating_sub(2);
+    let visible = app.visible_note_indices();
+    let selected = visible.iter().position(|&i| i == app.selected).unwrap_or(0);
+    let widths: Vec<usize> = visible
+        .iter()
+        .take(selected + 1)
+        .map(|&i| char_len(&tab_label(&app.notes[i], u16::MAX)) + 1) // +1 divider
+        .collect();
+    let mut start = 0;
+    while start < selected && widths[start..].iter().sum::<usize>() > inset_w as usize {
+        start += 1;
+    }
 
-    for (i, &note_idx) in visible_indices.iter().enumerate() {
+    let mut tabs = Vec::new();
+    let mut x = 1u16; // start at the inset column
+    for &note_idx in visible.iter().skip(start) {
         if x >= inset_w {
             break;
         }
-        let note = &app.notes[note_idx];
-        let remaining = inset_w.saturating_sub(x);
-        let label = tab_label(note, remaining);
+        let label = tab_label(&app.notes[note_idx], inset_w - x);
         let w = char_len(&label) as u16;
+        tabs.push((note_idx, x, label));
+        x = x.saturating_add(w + 1);
+    }
+    tabs
+}
 
-        let is_selected = note_idx == app.selected;
-        let note_color = parse_hex(&note.color);
-
-        let style = if is_selected {
+/// Render a single-line tab bar showing notes as colored tabs.
+/// The active note's tab is highlighted with the theme's selection border color.
+fn render_tabs(app: &App, frame: &mut Frame, theme: &Theme, width: u16) {
+    let mut end = 1u16;
+    for (note_idx, x, label) in tab_layout(app, width) {
+        let style = if note_idx == app.selected {
             Style::new()
                 .bg(theme.sel_border)
                 .fg(Color::Rgb(0x1a, 0x1a, 0x1a))
         } else {
-            Style::new().fg(note_color)
+            Style::new().fg(parse_hex(&app.notes[note_idx].color))
         };
-
+        let w = char_len(&label) as u16;
         render_par(frame, &label, style, Rect::new(x, 0, w, 1));
-        x += w;
-
-        // Divider between tabs (single space).
-        if i < visible_indices.len() - 1 && x < inset_w {
-            render_par(frame, " ", Style::new(), Rect::new(x, 0, 1, 1));
-            x += 1;
-        }
+        end = x.saturating_add(w);
     }
 
-    // Overflow indicator — only when we have more notes than could fit.
-    let rendered = visible_indices.len();
-    let total = app.notes.len();
-    if rendered < total && x < inset_w {
-        let more = format!(" +{}", total - rendered);
+    // How many notes the tag filter hides.
+    let hidden = app.count() - app.visible_count();
+    if hidden > 0 && end < width.saturating_sub(2) {
+        let more = format!(" +{hidden}");
         render_par(
             frame,
             &more,
             Style::new().fg(Color::Rgb(0x88, 0x88, 0x88)),
-            Rect::new(x, 0, char_len(&more) as u16, 1),
+            Rect::new(end, 0, char_len(&more) as u16, 1),
         );
     }
 }
@@ -166,28 +164,98 @@ fn render_tabs(app: &App, frame: &mut Frame, theme: &Theme, inset_w: u16) {
 /// Given an x-coordinate, return the note index whose tab is at that position,
 /// or `None` if no tab is at that x.
 pub fn note_index_at_tab_x(app: &App, mx: u16) -> Option<usize> {
-    let inset_w = app.width.saturating_sub(2);
-    let mut x = 1u16;
-    let visible = app.visible_note_indices();
+    tab_layout(app, app.width)
+        .into_iter()
+        .find(|(_, x, label)| mx >= *x && mx < x.saturating_add(char_len(label) as u16))
+        .map(|(note_idx, _, _)| note_idx)
+}
 
-    for &note_idx in &visible {
-        if x >= inset_w {
-            break;
-        }
-        let note = &app.notes[note_idx];
-        let remaining = inset_w.saturating_sub(x);
-        let label = tab_label(note, remaining);
-        let w = char_len(&label) as u16;
+// ── Card hit-testing ──────────────────────────────────────────────────────────
 
-        if mx >= x && mx < x + w {
-            return Some(note_idx);
+/// What a mouse position hits on the card of the note being edited.
+pub enum CardHit {
+    Title(usize),
+    Body { line: usize, col: usize },
+    Tags,
+}
+
+/// Mirror of `render_full_note`'s layout for the editing (non-overlay) card,
+/// which sits at (1, 1) and always has a border while editing.
+pub fn card_hit(app: &App, mx: u16, my: u16) -> Option<CardHit> {
+    let note = app.notes.get(app.selected)?;
+    let inner_w = app.width.saturating_sub(4);
+    let inner_h = app.height.saturating_sub(5);
+    let (header_y, body_y) = (2u16, 4u16);
+    let has_tags =
+        !note.tags.is_empty() || app.edit_focus == EditFocus::Tags || !note.tag_input.is_empty();
+    let body_h = inner_h.saturating_sub(if has_tags { 4 } else { 2 });
+    // A focused section is drawn one column further in, and carries the cursor glyph
+    // unless a selection is drawn instead.
+    let column = |focus: EditFocus| {
+        let focused = app.edit_focus == focus;
+        (mx.saturating_sub(2 + u16::from(focused)) as usize, focused)
+    };
+
+    if my == header_y {
+        let (col, focused) = column(EditFocus::Header);
+        let len = char_len(&note.title);
+        let width = inner_w.saturating_sub(if focused { 2 } else { 0 }) as usize;
+        let glyph = focused && !note.has_title_selection();
+        let pad = width.saturating_sub(len + usize::from(glyph)) / 2;
+        let mut col = col.saturating_sub(pad);
+        // A long title scrolls to keep the cursor in view.
+        if focused && len + usize::from(glyph) > width && note.title_cursor >= width {
+            col += note.title_cursor - width.saturating_sub(1);
         }
-        x += w + 1; // +1 for divider space
+        if glyph && col > note.title_cursor {
+            col -= 1;
+        }
+        Some(CardHit::Title(col.min(len)))
+    } else if my >= body_y && my < body_y.saturating_add(body_h) {
+        let mut col = column(EditFocus::Content).0;
+        let line = (my - body_y) as usize;
+        let (cursor_line, cursor_col) = note.cursor_pos();
+        // The body shows its cursor glyph whenever the note is edited, focused or not.
+        let glyph = !note.has_content_selection();
+        if glyph && line == cursor_line && col > cursor_col {
+            col -= 1;
+        }
+        Some(CardHit::Body { line, col })
+    } else if has_tags && my == body_y.saturating_add(body_h + 1) {
+        Some(CardHit::Tags)
+    } else {
+        None
     }
-    None
 }
 
 // ── Full note render ──────────────────────────────────────────────────────────
+
+/// Draw the selected note's card with its current focus and tag suggestions.
+fn render_card(app: &App, frame: &mut Frame, theme: &Theme, rect: Rect) {
+    let note = &app.notes[app.selected];
+    let header_focused = note.editing && app.edit_focus == EditFocus::Header;
+    let tag_focused = note.editing && app.edit_focus == EditFocus::Tags;
+    let tag_suggestions: Vec<&str> = if tag_focused && !note.tag_input.is_empty() {
+        let input = note.tag_input.to_lowercase();
+        app.all_tags
+            .iter()
+            .filter(|t| t.to_lowercase().contains(&input))
+            .take(5)
+            .map(|s| s.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    render_full_note(
+        note,
+        theme,
+        header_focused,
+        tag_focused,
+        &tag_suggestions,
+        rect,
+        frame,
+    );
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_full_note(
@@ -214,8 +282,6 @@ fn render_full_note(
 
     let border_fg = if note.editing {
         Color::Rgb(0, 0, 0)
-    } else if note.border_style == "hidden" && !note.editing {
-        bg
     } else {
         fg
     };
@@ -244,7 +310,7 @@ fn render_full_note(
     let header_display = if has_title {
         let title_with_cursor = if header_focused {
             let mut t = note.title.clone();
-            t.insert(note.title_cursor, '█');
+            t.insert(char_idx_to_byte(&note.title, note.title_cursor), '█');
             t
         } else {
             note.title.clone()
@@ -288,7 +354,7 @@ fn render_full_note(
     };
     // When there's a title selection, build styled spans with selection highlight.
     let header_line: Line = if note.has_title_selection() && header_focused {
-        render_title_with_selection(note, title_width, base_style, theme)
+        render_title_with_selection(note, title_width, theme)
     } else {
         let hdr_style = if header_focused {
             Style::new().fg(theme.sel_border)
@@ -401,102 +467,49 @@ fn render_full_note(
     };
 
     // ── Render ──────────────────────────────────────────────────────────────────
-    if note.border_style == "hidden" && !note.editing {
-        // ── Header ───────
-        if header_focused {
-            frame.render_widget(
-                focus_block(),
-                Rect::new(inner_x, inner_y.saturating_sub(1), inner_w, 3),
-            );
-        }
-        frame.render_widget(Paragraph::new(header_line).style(bg_style), header_render);
-        // ── Header separator (skipped when adjacent section focused) ──
-        if !header_focused && !content_focused {
-            frame.render_widget(
-                Paragraph::new(header_sep_line.clone()),
-                Rect::new(inner_x, header_sep_y, inner_w, 1),
-            );
-        }
-        // ── Body ───────
-        if content_focused {
-            frame.render_widget(
-                focus_block(),
-                Rect::new(inner_x, header_sep_y, inner_w, body_h + 2),
-            );
-        }
-        frame.render_widget(Paragraph::new(body_lines).style(bg_style), body_render);
-        // ── Tags ───────
-        if tags_section_h > 0 {
-            if !content_focused && !tag_focused {
-                frame.render_widget(
-                    Paragraph::new(tags_sep_line.clone()),
-                    Rect::new(inner_x, tags_sep_y, inner_w, 1),
-                );
-            }
-            if tag_focused {
-                frame.render_widget(focus_block(), Rect::new(inner_x, tags_sep_y, inner_w, 3));
-            }
-            render_tags_chips(
-                note,
-                tag_focused,
-                theme,
-                bg_style,
-                tags_render,
-                frame,
-                tags_render.width,
-            );
-        }
-    } else {
+    if has_border {
         let block = Block::bordered()
             .border_type(border_type)
             .border_style(Style::new().fg(border_fg))
             .style(bg_style);
         frame.render_widget(&block, rect);
+    }
 
-        // ── Header ───────
-        if header_focused {
+    // ── Header ───────
+    if header_focused {
+        frame.render_widget(
+            focus_block(),
+            Rect::new(inner_x, inner_y.saturating_sub(1), inner_w, 3),
+        );
+    }
+    frame.render_widget(Paragraph::new(header_line).style(bg_style), header_render);
+    // ── Header separator (skipped when adjacent section focused) ──
+    if !header_focused && !content_focused {
+        frame.render_widget(
+            Paragraph::new(header_sep_line.clone()),
+            Rect::new(inner_x, header_sep_y, inner_w, 1),
+        );
+    }
+    // ── Body ───────
+    if content_focused {
+        frame.render_widget(
+            focus_block(),
+            Rect::new(inner_x, header_sep_y, inner_w, body_h + 2),
+        );
+    }
+    frame.render_widget(Paragraph::new(body_lines).style(bg_style), body_render);
+    // ── Tags ───────
+    if tags_section_h > 0 {
+        if !content_focused && !tag_focused {
             frame.render_widget(
-                focus_block(),
-                Rect::new(inner_x, inner_y.saturating_sub(1), inner_w, 3),
+                Paragraph::new(tags_sep_line.clone()),
+                Rect::new(inner_x, tags_sep_y, inner_w, 1),
             );
         }
-        frame.render_widget(Paragraph::new(header_line).style(bg_style), header_render);
-        // ── Header separator (skipped when adjacent section focused) ──
-        if !header_focused && !content_focused {
-            frame.render_widget(
-                Paragraph::new(header_sep_line.clone()),
-                Rect::new(inner_x, header_sep_y, inner_w, 1),
-            );
+        if tag_focused {
+            frame.render_widget(focus_block(), Rect::new(inner_x, tags_sep_y, inner_w, 3));
         }
-        // ── Body ───────
-        if content_focused {
-            frame.render_widget(
-                focus_block(),
-                Rect::new(inner_x, header_sep_y, inner_w, body_h + 2),
-            );
-        }
-        frame.render_widget(Paragraph::new(body_lines).style(bg_style), body_render);
-        // ── Tags ───────
-        if tags_section_h > 0 {
-            if !content_focused && !tag_focused {
-                frame.render_widget(
-                    Paragraph::new(tags_sep_line.clone()),
-                    Rect::new(inner_x, tags_sep_y, inner_w, 1),
-                );
-            }
-            if tag_focused {
-                frame.render_widget(focus_block(), Rect::new(inner_x, tags_sep_y, inner_w, 3));
-            }
-            render_tags_chips(
-                note,
-                tag_focused,
-                theme,
-                bg_style,
-                tags_render,
-                frame,
-                tags_render.width,
-            );
-        }
+        render_tags_chips(note, tag_focused, theme, bg_style, tags_render, frame);
     }
 
     // ── Autocomplete popup (above tags, overlaying content) ─────────────────────
@@ -541,7 +554,6 @@ fn render_full_note(
 
 /// Render tags as `[bracketed]` chips, right-aligned within `rect`.
 /// Highlights the selected tag when `tag_focused` is true.
-#[allow(clippy::too_many_arguments)]
 fn render_tags_chips(
     note: &Note,
     tag_focused: bool,
@@ -549,8 +561,8 @@ fn render_tags_chips(
     bg_style: Style,
     rect: Rect,
     frame: &mut Frame,
-    inner_w: u16,
 ) {
+    let inner_w = rect.width;
     let fg = Color::Rgb(0x1a, 0x1a, 0x1a);
 
     // No tags and not focused → dim placeholder, right-aligned.
@@ -613,23 +625,21 @@ fn render_overlay(app: &App, frame: &mut Frame, theme: &Theme) {
         return;
     }
 
-    let note = &app.notes[app.selected];
-
     // Centre the note vertically with a small top margin.
     let render_h = (h as f64 * 0.6) as u16;
     let render_y = (h - render_h) / 3;
     let note_rect = Rect::new(1, render_y, w.saturating_sub(2), render_h);
 
-    render_full_note(note, theme, false, false, &[], note_rect, frame);
+    render_card(app, frame, theme, note_rect);
 
     // Footer with overlay-specific hints.
-    render_bar(
+    render_par(
         frame,
         " Esc:close  │  full-screen overlay",
         Style::new().bg(theme.status_bg).fg(theme.status_fg),
         Rect::new(0, h - 2, w, 1),
     );
-    render_bar(
+    render_par(
         frame,
         " Tab:focus  Enter:newline  Backspace:delete  ←/→:move cursor",
         Style::new().bg(theme.hint_bg).fg(theme.hint_fg),
@@ -659,7 +669,8 @@ fn render_welcome(frame: &mut Frame, area: Rect, theme: &Theme) {
     ];
     let content = lines.join("\n");
 
-    let box_w = 42u16;
+    // Widest line plus borders and padding.
+    let box_w = lines.iter().map(|l| char_len(l)).max().unwrap_or(0) as u16 + 6;
     let box_h = lines.len() as u16 + 4; // padding + borders
     let start_x = (w.saturating_sub(box_w)) / 2;
     let start_y = (h.saturating_sub(box_h)) / 3;
@@ -673,7 +684,8 @@ fn render_welcome(frame: &mut Frame, area: Rect, theme: &Theme) {
     let par = Paragraph::new(content)
         .block(block)
         .style(Style::new().fg(theme.status_fg));
-    frame.render_widget(par, Rect::new(start_x, start_y, box_w, box_h));
+    let rect = Rect::new(start_x, start_y, box_w, box_h).intersection(area);
+    frame.render_widget(par, rect);
 }
 
 // ── Context menu ──────────────────────────────────────────────────────────────
@@ -718,7 +730,7 @@ fn render_menu(app: &App, frame: &mut Frame, theme: &Theme) {
         .style(Style::new().bg(theme.hint_bg));
 
     let par = Paragraph::new(items).block(block);
-    let menu_rect = Rect::new(app.menu.x, app.menu.y, menu_w, menu_h);
+    let menu_rect = Rect::new(app.menu.x, app.menu.y, menu_w, menu_h).intersection(frame.area());
     frame.render_widget(par, menu_rect);
 }
 
@@ -777,7 +789,7 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
 
     let start_x = (w.saturating_sub(box_w)) / 2;
     let start_y = (area.height.saturating_sub(box_h)) / 4;
-    let help_rect = Rect::new(start_x, start_y, box_w, box_h);
+    let help_rect = Rect::new(start_x, start_y, box_w, box_h).intersection(area);
 
     // Clear the area behind the help overlay so underlying content doesn't bleed through.
     frame.render_widget(Clear, help_rect);
@@ -801,7 +813,7 @@ fn render_footer(app: &App, frame: &mut Frame, theme: &Theme, h: u16) {
 
     // Status bar (line h-1).
     if h >= 2 {
-        render_bar(
+        render_par(
             frame,
             &app.status_text(),
             Style::new().bg(theme.status_bg).fg(theme.status_fg),
@@ -811,7 +823,7 @@ fn render_footer(app: &App, frame: &mut Frame, theme: &Theme, h: u16) {
 
     // Hint bar (line h).
     if h >= 1 {
-        render_bar(
+        render_par(
             frame,
             app.hint_bar(),
             Style::new().bg(theme.hint_bg).fg(theme.hint_fg),
@@ -822,13 +834,9 @@ fn render_footer(app: &App, frame: &mut Frame, theme: &Theme, h: u16) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Render a single-line paragraph into a rect with the given text and style.
+/// Render a single line of styled text, clipped to the frame.
 fn render_par(frame: &mut Frame, text: &str, style: Style, rect: Rect) {
-    frame.render_widget(Paragraph::new(text).style(style), rect);
-}
-
-/// Render a bar (full-width single line) with text and style.
-fn render_bar(frame: &mut Frame, text: &str, style: Style, rect: Rect) {
+    let rect = rect.intersection(frame.area());
     frame.render_widget(Paragraph::new(text).style(style), rect);
 }
 
@@ -897,12 +905,7 @@ fn render_content_with_selection(note: &Note, max_line: u16, base_style: Style) 
 
 /// Build a title Line with the selected range highlighted.
 /// Includes cursor marker only at the active end of the selection.
-fn render_title_with_selection<'a>(
-    note: &'a Note,
-    title_width: u16,
-    _base_style: Style,
-    theme: &'a Theme,
-) -> Line<'a> {
+fn render_title_with_selection<'a>(note: &'a Note, title_width: u16, theme: &'a Theme) -> Line<'a> {
     let Some((ts, te)) = note.title_selection_range() else {
         return Line::from(Span::styled(
             note.title.clone(),
@@ -972,5 +975,212 @@ fn render_title_with_selection<'a>(
         Line::from(spans)
     } else {
         Line::from(Span::styled(padded, line_style))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::SaveData;
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+
+    /// One empty note, 80x24. `dirty` is never flushed, so nothing touches disk.
+    fn app() -> App {
+        let mut app = App::new(SaveData {
+            notes: Vec::new(),
+            theme_idx: 0,
+        });
+        (app.width, app.height) = (80, 24);
+        app.add_note();
+        app
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        text.chars().for_each(|c| key(app, KeyCode::Char(c)));
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn draw(app: &mut App, w: u16, h: u16) -> Buffer {
+        (app.width, app.height) = (w, h);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render(app, f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn find(buf: &Buffer, symbol: &str) -> (u16, u16) {
+        let area = *buf.area();
+        (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| buf[(x, y)].symbol() == symbol)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_no_panic_at_any_size() {
+        for w in 1..60 {
+            for h in 1..30 {
+                let mut a = app();
+                draw(&mut a, w, h);
+                key(&mut a, KeyCode::Char('?'));
+                draw(&mut a, w, h);
+                key(&mut a, KeyCode::Char('?'));
+                mouse(
+                    &mut a,
+                    MouseEventKind::Down(MouseButton::Right),
+                    w - 1,
+                    h / 2,
+                );
+                draw(&mut a, w, h);
+                key(&mut a, KeyCode::Esc);
+                key(&mut a, KeyCode::Char('e'));
+                for _ in 0..3 {
+                    type_text(&mut a, "ab");
+                    draw(&mut a, w, h);
+                    key(&mut a, KeyCode::Tab);
+                }
+                key(&mut a, KeyCode::Esc);
+                key(&mut a, KeyCode::Char('O'));
+                draw(&mut a, w, h);
+                a.notes.clear();
+                a.show_overlay = false;
+                draw(&mut a, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn test_non_ascii_title_renders() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('e'));
+        type_text(&mut a, "Ää");
+        key(&mut a, KeyCode::Left);
+        draw(&mut a, 80, 24);
+    }
+
+    #[test]
+    fn test_named_keys_do_not_type() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('e'));
+        key(&mut a, KeyCode::Up);
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Delete);
+        a.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(a.notes[0].title, "");
+        assert_eq!(a.notes[0].content, "");
+        type_text(&mut a, "xy");
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Delete);
+        assert_eq!(a.notes[0].content, "x");
+    }
+
+    #[test]
+    fn test_overlay_types_into_content() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('e'));
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Char('O'));
+        type_text(&mut a, "q");
+        assert!(!a.should_quit);
+        assert_eq!(a.notes[0].content, "q");
+    }
+
+    #[test]
+    fn test_filter_never_selects_hidden_note() {
+        let mut a = app();
+        a.add_note();
+        a.notes[1].tags.push("x".into());
+        a.refresh_all_tags();
+        key(&mut a, KeyCode::Char('T'));
+        assert_eq!(a.selected, 1);
+        key(&mut a, KeyCode::Right);
+        assert_eq!(a.selected, 1);
+        key(&mut a, KeyCode::Char('n'));
+        assert!(a.filter_tag.is_empty());
+    }
+
+    #[test]
+    fn test_selected_tab_stays_on_screen() {
+        let mut a = app();
+        (0..30).for_each(|_| a.add_note());
+        a.selected = 30;
+        let tabs = tab_layout(&a, 80);
+        assert!(tabs.iter().any(|t| t.0 == 30));
+    }
+
+    #[test]
+    fn test_scroll_cannot_change_delete_target() {
+        let mut a = app();
+        a.add_note();
+        key(&mut a, KeyCode::Char('d'));
+        mouse(&mut a, MouseEventKind::ScrollDown, 5, 5);
+        assert_eq!(a.selected, 0);
+    }
+
+    #[test]
+    fn test_double_click_on_scrolled_tabs_edits_the_clicked_note() {
+        let mut a = app();
+        (0..30).for_each(|_| a.add_note());
+        a.selected = 30;
+        let click = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut a, click, 2, 0);
+        let first = a.selected;
+        mouse(&mut a, click, 2, 0);
+        assert_eq!(a.selected, first);
+        assert!(a.notes[first].editing);
+    }
+
+    #[test]
+    fn test_click_with_a_selection_is_not_off_by_one() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('e'));
+        key(&mut a, KeyCode::Tab);
+        type_text(&mut a, "abcdef");
+        key(&mut a, KeyCode::Home);
+        a.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+        // Row 4 is the first body row; the tab above it shows the same text.
+        let buf = draw(&mut a, 80, 24);
+        let x = (0..80).find(|&x| buf[(x, 4)].symbol() == "d").unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, 4);
+        assert_eq!(a.notes[0].cursor, 3);
+
+        // The same from the header, where the body still shows its cursor glyph.
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::BackTab);
+        let buf = draw(&mut a, 80, 24);
+        let x = (0..80).find(|&x| buf[(x, 4)].symbol() == "d").unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, 4);
+        assert_eq!(a.notes[0].cursor, 3);
+    }
+
+    #[test]
+    fn test_click_lands_on_the_clicked_character() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('e'));
+        type_text(&mut a, "title");
+        key(&mut a, KeyCode::Tab);
+        type_text(&mut a, "abc");
+        // "c" appears nowhere else before the card body in row order.
+        let (x, y) = find(&draw(&mut a, 80, 24), "c");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert_eq!(a.notes[0].cursor, 2);
+        let buf = draw(&mut a, 80, 24);
+        let x = (0..80).find(|&x| buf[(x, 2)].symbol() == "l").unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, 2);
+        assert_eq!(a.notes[0].title_cursor, 3);
     }
 }

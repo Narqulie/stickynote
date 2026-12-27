@@ -28,7 +28,7 @@ Help (`?`) keeps a keyboard reference handy, themed to match whatever colour sch
 
 ![Right-click context menu on a note tab](screenshots/6.png)
 
-Right-click a tab for quick actions: edit, change colour or border, add a tag, duplicate, or delete.
+Right-click a tab for quick actions: edit, change colour or border, add a tag, or delete.
 
 ## Install
 
@@ -90,9 +90,9 @@ stickynote --board /tmp/scratch.json --theme mono
 | `?` | Help overlay |
 | `^R` | Cycle theme: dark → light → mono |
 | `Tab` / `Shift+Tab` | Next / previous note (normal mode); cycle focus Header→Content→Tags (edit mode) |
-| `←/→` / `j/k` | Navigate tabs (normal mode); move cursor (edit mode, content focus) |
+| `←/→` / `↑/↓` / `j/k` | Navigate tabs (normal mode); arrows move the cursor in edit mode |
 | `Esc` | Cancel input / stop editing / clear filter |
-| `q` / `^C` | Quit |
+| `q` / `^C` | Quit (`^C` copies when text is selected) |
 
 ### Mouse
 
@@ -100,9 +100,9 @@ stickynote --board /tmp/scratch.json --theme mono
 |--------|-------------|
 | Left-click a tab | Select that note |
 | Double-click a tab | Select and enter edit mode |
-| Right-click a tab | Context menu (edit, colour, border, tag, delete) |
+| Right-click a tab | Context menu (edit, colour, border, tag, delete with confirmation) |
 | Middle-click a tab | Delete that note |
-| Right-click empty space | Context menu with "New note" |
+| Right-click on an empty board | Context menu with "New note" |
 | Click the content area | Toggle editing on the selected note |
 | Scroll wheel | Cycle through notes |
 | Click left third of status bar | Cycle theme |
@@ -116,7 +116,7 @@ When editing a note, `Tab` cycles the focus between three sections, each with it
 - **Content** — the body. Full text editing with line navigation (`↑/↓`), `Home`/`End`, `Enter` for newlines.
 - **Tags** — inline tag management. Type + `Enter` to add, `←/→` to select existing tags, `Backspace` or `Delete` to remove them. Autocomplete pops up when you start typing.
 
-`Esc` exits edit mode. Your cursor position and the section you were in are preserved.
+`Esc` exits edit mode. Editing again starts in the header with the cursor at the end of each field. In the overlay it starts in the content.
 
 ### Markdown
 
@@ -127,7 +127,7 @@ Content supports inline formatting that renders in the note view:
 - `~~strikethrough~~`
 - `` `code` `` (amber on dark background)
 
-Delimiters are stripped on hover, rendered when the note is selected.
+Delimiters are hidden and the formatting applied on the note card, also while editing.
 
 ### Themes
 
@@ -139,7 +139,7 @@ Three built-in themes, cycled with `^R`:
 
 ## Data
 
-Everything lives in `~/.stickynote/board.json`. It's plain JSON — you can read it, edit it, back it up, or version-control it. Corrupt or missing files are handled gracefully (you just get a blank board).
+Everything lives in `~/.stickynote/board.json`. It's plain JSON — you can read it, edit it, back it up, or version-control it. A missing file gives a blank board. A file that does not parse also gives a blank board, after a copy is saved as `board.json.corrupt-<timestamp>`. Only `notes` and each note's `content` are required. Saves replace the file atomically.
 
 ```json
 {

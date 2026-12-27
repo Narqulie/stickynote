@@ -6,14 +6,14 @@ Ratatui + Crossterm sticky notes TUI. Rust edition 2024, single crate (5 Rust so
 
 ```bash
 cargo build --release          # binary at target/release/stickynote
-cargo test                     # 31 tests (note.rs: 27, persistence.rs: 4)
+cargo test                     # unit tests in note.rs, persistence.rs and ui.rs
 cargo clippy -- -D warnings    # zero warnings — no #[allow(...)] without justification
 cargo fmt                      # rustfmt defaults, no config
 ```
 
 ## Release
 
-GitHub Actions workflow (`.github/workflows/release.yml`) runs CI checks on every push/PR to main, and auto-publishes when it detects a version bump in `Cargo.toml`:
+GitHub Actions workflow (`.github/workflows/release.yml`) runs CI checks on every push/PR to master, and auto-publishes when it detects a version bump in `Cargo.toml`:
 
 1. **CI check** — `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check`
 2. **crates.io** — `cargo publish` 
@@ -40,7 +40,7 @@ git push
 | `app.rs` | `App` struct + keyboard/mouse dispatch, note ops, tab-navigable editing (Header/Content/Tags), delete + clear-tags confirmation, context menu, double-click (350ms), input modes, clipboard ops (copy/cut/paste), mouse drag-to-select |
 | `note.rs` | `Note` (editing state per-note, not via InputMode), `Theme`, 10 colours, 5 border styles, `parse_md()` / `strip_md()`, text selection fields + 12 helper methods |
 | `ui.rs` | `render()` — single-line tab bar, full note card with per-section focus borders, selection highlights (gray bg, white fg), autocomplete popup, overlay, context menu, help, welcome, 2-line footer |
-| `persistence.rs` | `SaveData`/`SavedNote`, serde JSON, `~/.stickynote/board.json`, graceful on missing/corrupt, field validation |
+| `persistence.rs` | `SaveData`/`SavedNote`, serde JSON, `~/.stickynote/board.json`, atomic save, unparseable file copied aside, field validation |
 
 ## Critical Design Details
 
@@ -52,6 +52,10 @@ git push
 - **Key dispatch**: converts `KeyEvent` to a flat string (`"c"`, `"^c"`, `"enter"`, `"shift+tab"`...), matches `ks.as_str()`. Preserve this pattern.
 - **Double-click**: 350ms window, ≤2px distance. Tracked via `last_click: Instant`, `last_click_btn`, `last_click_x/y`.
 - **Debounced save**: `dirty: bool`, saves after 200ms of inactivity via `last_save: Instant`.
+- **Named keys never type text**: text inserts go through `typed_char()`, which accepts only one-character key strings.
+- **Layout mirrors**: `card_hit()` in `ui.rs` repeats `render_full_note()`'s geometry for mouse clicks. Change them together. Tabs share `tab_layout()`.
+- **Tag filter**: `keep_selection_visible()` stops the selection resting on a hidden note.
+- **Tests must not touch `~/.stickynote`**: use a temp path.
 - **Click to edit** must use `toggle_edit()` — not `note.editing = !note.editing`. `toggle_edit()` resets cursors, `edit_focus`, and clears all selections.
 - **Shift+Tab** = `KeyCode::BackTab` (crossterm sends `BackTab`, not `Tab+SHIFT`). Also handled in `KeyCode::Tab` with `KeyModifiers::SHIFT` check.
 - **Tab-to-autofill in Tags focus**: If `tag_input` partially matches `all_tags`, Tab fills with first match (uses `.cloned()` to avoid borrow conflict). Tab only cycles focus when no match.
@@ -61,6 +65,7 @@ git push
 - **Autocomplete popup height**: `popup_h = (suggestions.len() + 2).min(max)` — the `+2` accounts for `Block::bordered()` top/bottom. Guard `popup_h >= 3`.
 - **Autocomplete filter**: ALL matching global tags shown (duplicate prevention at Enter-commit). Do not re-add exclusion filter `.filter(|t| !note.has_tag(t))`.
 - **`render_welcome()`** and **`render_menu()`** take `&Theme` and use theme colors (not hardcoded greys).
+- **Overlay mouse**: left click and drag are ignored there; positioning is keyboard-only.
 - **Mouse drag (`mouse_dragging: bool`)**: On `MouseEventKind::Drag(Left)`, sets `mouse_dragging = true`, initializes `sel_start` if None, and calls `mouse_edit_drag()` to update `sel_end`. On `Up`, resets `mouse_dragging`.
 
 ### Key Bindings
@@ -112,6 +117,7 @@ git push
 - **No `#[derive(Default)]`** — all defaults explicit in `Note::new()` and `App::new()`.
 - **`unwrap()`** tolerated only where failure is impossible (`dirs::home_dir()` in a TUI, `arboard::Clipboard::new()`).
 - **`font_style` field is dead UI code** — stored/loaded from JSON for backward compat, but no UI to change it. Keep field in struct/tests/persistence. All new notes get `"normal"`.
+- **Quit with a failing save** prints the board JSON to stderr.
 - **`save_board()`** returns `Result<(), String>`. Errors propagate to `App.save_error` via the auto-save loop and `flush_save()`. Displayed as `⚠ {msg}` in the status bar.
 - **`strip_md()`** is live — used in `tab_label()` so markdown syntax doesn't appear in tab previews. Returns `String`.
 

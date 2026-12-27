@@ -88,13 +88,13 @@ pub struct Note {
     pub tag_cursor: Option<usize>,
 
     // ── Text selection (transient, not persisted) ─────────────────────────
-    /// Content selection anchor byte position.
+    /// Content selection anchor, as a char index.
     pub sel_start: Option<usize>,
-    /// Content selection active end byte position.
+    /// Content selection active end, as a char index.
     pub sel_end: Option<usize>,
-    /// Title selection anchor byte position.
+    /// Title selection anchor, as a char index.
     pub title_sel_start: Option<usize>,
-    /// Title selection active end byte position.
+    /// Title selection active end, as a char index.
     pub title_sel_end: Option<usize>,
 }
 
@@ -316,11 +316,6 @@ pub fn cycle_str<'a>(slice: &'a [&'a str], current: &'a str) -> &'a str {
         }
     }
     current
-}
-
-/// Absolute difference between two `u16` values, saturating.
-pub fn abs_diff_u16(a: u16, b: u16) -> u16 {
-    a.abs_diff(b)
 }
 
 /// Look up the human-readable name for a note colour hex value.
@@ -583,13 +578,6 @@ mod tests {
         assert_eq!(cycle_str(&slice, "a"), "b");
         assert_eq!(cycle_str(&slice, "c"), "a");
         assert_eq!(cycle_str(&slice, "x"), "x");
-    }
-
-    #[test]
-    fn test_abs_diff_u16() {
-        assert_eq!(abs_diff_u16(5, 3), 2);
-        assert_eq!(abs_diff_u16(3, 5), 2);
-        assert_eq!(abs_diff_u16(0, 0), 0);
     }
 
     #[test]

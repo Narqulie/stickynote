@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::note::{BORDER_STYLES, NOTE_COLORS, Note};
 
@@ -13,6 +14,7 @@ use crate::note::{BORDER_STYLES, NOTE_COLORS, Note};
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SaveData {
     pub notes: Vec<SavedNote>,
+    #[serde(default)]
     pub theme_idx: usize,
 }
 
@@ -22,9 +24,13 @@ pub struct SavedNote {
     pub content: String,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub color: String,
+    #[serde(default)]
     pub font_style: String,
+    #[serde(default)]
     pub border_style: String,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -38,34 +44,33 @@ pub fn board_path() -> PathBuf {
 
 // ── Load ──────────────────────────────────────────────────────────────────────
 
-/// Load board state from the default path, returning an empty board on error.
-pub fn load_board() -> SaveData {
-    load_board_from(&board_path())
-}
-
-/// Load board state from a custom path, returning an empty board on error.
-pub fn load_board_from(path: &Path) -> SaveData {
-    if !path.exists() {
-        return SaveData {
-            notes: Vec::new(),
-            theme_idx: 0,
-        };
-    }
-    match fs::File::open(path) {
-        Ok(file) => {
-            let reader = BufReader::new(file);
-            match serde_json::from_reader(reader) {
-                Ok(data) => data,
-                Err(_) => SaveData {
-                    notes: Vec::new(),
-                    theme_idx: 0,
-                },
-            }
+/// Load the board at `path`. A missing file is an empty board. A file that does not
+/// parse is copied aside before the next save can overwrite it, and the second value
+/// says where. A file that cannot be read or copied is an error.
+pub fn load_board_from(path: &Path) -> io::Result<(SaveData, Option<String>)> {
+    let empty = SaveData {
+        notes: Vec::new(),
+        theme_idx: 0,
+    };
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((empty, None)),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(data) => Ok((data, None)),
+        Err(e) => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(format!(".corrupt-{secs}"));
+            fs::copy(path, &backup)?;
+            // Name first: the status bar cuts off the end.
+            let name = Path::new(&backup).file_name().unwrap_or_default();
+            let warning = format!("unreadable board, copy: {} ({e})", name.display());
+            Ok((empty, Some(warning)))
         }
-        Err(_) => SaveData {
-            notes: Vec::new(),
-            theme_idx: 0,
-        },
     }
 }
 
@@ -82,14 +87,26 @@ pub fn save_board(data: &SaveData, custom_path: Option<&PathBuf>) -> Result<(), 
 }
 
 fn save_board_at(data: &SaveData, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
+    // Write beside the target and rename, so a failed write leaves the old board intact.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(parent) = target.parent()
         && !parent.exists()
     {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let file = fs::File::create(path).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(file, data).map_err(|e| e.to_string())?;
-    Ok(())
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(".tmp");
+    let json = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
+    let write = || -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        if let Ok(meta) = fs::metadata(&target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(&json)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &target)
+    };
+    write().map_err(|e| e.to_string())
 }
 
 // ── Conversion ────────────────────────────────────────────────────────────────
@@ -214,11 +231,37 @@ mod tests {
         assert!(!notes[0].editing);
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("stickynote-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("board.json")
+    }
+
     #[test]
-    fn test_load_board_never_panics() {
-        let save = load_board(); // reads ~/.stickynote/board.json; may or may not exist
-        // Should never panic regardless of whether file exists
-        assert!(save.theme_idx < 10); // theme_idx is always sane
+    fn test_unparseable_board_is_kept() {
+        let path = scratch("corrupt");
+        fs::write(&path, "{\"notes\": [ precious").unwrap();
+        let (data, warning) = load_board_from(&path).unwrap();
+        assert!(data.notes.is_empty());
+        assert!(warning.is_some());
+        save_board_at(&data, &path).unwrap();
+        let kept = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains(".corrupt-"))
+            .unwrap();
+        assert!(fs::read_to_string(kept).unwrap().contains("precious"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn test_hand_written_board_with_missing_fields_loads() {
+        let path = scratch("minimal");
+        fs::write(&path, r#"{"notes": [{"content": "hi"}]}"#).unwrap();
+        let (data, warning) = load_board_from(&path).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(data.into_notes()[0].content, "hi");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

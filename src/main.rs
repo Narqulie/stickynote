@@ -38,13 +38,15 @@ fn main() -> io::Result<()> {
     let cli = Cli::parse();
 
     // Load persisted board state (custom path or default).
-    let save_data = if let Some(ref path) = cli.board {
-        persistence::load_board_from(path)
-    } else {
-        persistence::load_board()
-    };
+    let path = cli.board.clone().unwrap_or_else(persistence::board_path);
+    let (save_data, warning) = persistence::load_board_from(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     let mut app = app::App::new(save_data);
     app.board_path = cli.board;
+    if let Some(warning) = warning {
+        eprintln!("stickynote: {}: {warning}", path.display());
+        app.save_error = warning;
+    }
 
     // Override theme from CLI flag.
     if let Some(ref theme_name) = cli.theme
@@ -67,6 +69,13 @@ fn main() -> io::Result<()> {
 
     // Flush any pending save on exit.
     app.flush_save();
+    if app.dirty {
+        // Last chance: put the board on the terminal rather than lose it.
+        eprintln!("stickynote: could not save: {}", app.save_error);
+        if let Ok(json) = serde_json::to_string_pretty(&app.to_save_data()) {
+            eprintln!("{json}");
+        }
+    }
 
     result
 }
@@ -75,6 +84,11 @@ fn run_app(terminal: &mut DefaultTerminal, app: &mut app::App) -> io::Result<()>
     let save_threshold = Duration::from_millis(200);
 
     while !app.should_quit {
+        // Mouse hit-testing needs the size from the first frame, not only after a resize.
+        let size = terminal.size()?;
+        app.width = size.width;
+        app.height = size.height;
+
         // Render the current state.
         terminal.draw(|frame| ui::render(app, frame))?;
 
@@ -83,27 +97,13 @@ fn run_app(terminal: &mut DefaultTerminal, app: &mut app::App) -> io::Result<()>
             match read()? {
                 Event::Key(key) => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
-                Event::Resize(w, h) => {
-                    app.width = w;
-                    app.height = h;
-                }
                 _ => {}
             }
         }
 
         // Debounced auto-save: write to disk if dirty and enough time has passed.
         if app.dirty && app.last_save.elapsed() >= save_threshold {
-            let data = app.to_save_data();
-            match persistence::save_board(&data, app.board_path.as_ref()) {
-                Ok(()) => {
-                    app.dirty = false;
-                    app.last_save = std::time::Instant::now();
-                    app.save_error.clear();
-                }
-                Err(e) => {
-                    app.save_error = e;
-                }
-            }
+            app.flush_save();
         }
     }
 

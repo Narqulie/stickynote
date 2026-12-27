@@ -8,10 +8,10 @@ use crossterm::event::{
 };
 
 use crate::note::{
-    self, BORDER_STYLES, NOTE_COLORS, Note, abs_diff_u16, char_idx_to_byte, char_len, color_name,
-    cycle_str,
+    self, BORDER_STYLES, NOTE_COLORS, Note, char_idx_to_byte, char_len, color_name, cycle_str,
 };
 use crate::persistence::SaveData;
+use crate::ui::CardHit;
 
 // ── Input modes ───────────────────────────────────────────────────────────────
 
@@ -90,6 +90,8 @@ pub struct App {
     pub last_click_btn: Option<MouseButton>,
     pub last_click_x: u16,
     pub last_click_y: u16,
+    /// Note selected by the previous click, if that click hit its tab.
+    pub last_tab: Option<usize>,
 
     // Save debounce.
     pub last_save: Instant,
@@ -129,6 +131,7 @@ impl App {
             last_click_btn: None,
             last_click_x: 0,
             last_click_y: 0,
+            last_tab: None,
             last_save: Instant::now(),
             save_error: String::new(),
             dirty: false,
@@ -138,9 +141,6 @@ impl App {
             board_path: None,
             mouse_dragging: false,
         };
-        if app.count() > 0 {
-            app.selected = 0;
-        }
         app.refresh_all_tags();
         app
     }
@@ -175,6 +175,27 @@ impl App {
 
     /// Process a crossterm key event and update application state.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.dispatch_key(key);
+        self.keep_selection_visible();
+    }
+
+    /// Under a tag filter, never leave a hidden note selected: keys would act on it unseen.
+    fn keep_selection_visible(&mut self) {
+        if self.filter_tag.is_empty() || self.notes.get(self.selected).is_some_and(|n| n.editing) {
+            return;
+        }
+        let visible = self.visible_note_indices();
+        match visible
+            .iter()
+            .find(|&&i| i >= self.selected)
+            .or(visible.last())
+        {
+            Some(&i) => self.selected = i,
+            None => self.filter_tag.clear(),
+        }
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
             return;
         }
@@ -423,9 +444,13 @@ impl App {
 
     fn handle_overlay_key(&mut self, ks: &str) {
         match ks {
-            "q" | "^c" => {
-                self.flush_save();
-                self.should_quit = true;
+            "^c" => {
+                if self.notes[self.selected].any_selection() {
+                    self.copy_selection();
+                } else {
+                    self.flush_save();
+                    self.should_quit = true;
+                }
             }
             "esc" => {
                 self.toggle_overlay();
@@ -469,7 +494,7 @@ impl App {
                 self.mode = InputMode::TagInput;
                 self.input.clear();
             }
-            MenuAction::Delete => self.delete_selected(),
+            MenuAction::Delete => self.confirm_delete = true,
             MenuAction::NewNote => self.add_note(),
             MenuAction::Close => {}
         }
@@ -498,9 +523,7 @@ impl App {
                 self.input.pop();
             }
             _ => {
-                if let Some(c) = ks.chars().next()
-                    && !c.is_control()
-                {
+                if let Some(c) = typed_char(ks) {
                     self.input.push(c);
                 }
             }
@@ -523,9 +546,7 @@ impl App {
                 self.input.pop();
             }
             _ => {
-                if let Some(c) = ks.chars().next()
-                    && !c.is_control()
-                {
+                if let Some(c) = typed_char(ks) {
                     self.input.push(c);
                 }
             }
@@ -537,6 +558,12 @@ impl App {
     fn handle_edit_key(&mut self, ks: &str) {
         if self.selected >= self.count() {
             return;
+        }
+
+        // An empty selection still holds an anchor; drop it so the next Shift+arrow starts here.
+        let note = &mut self.notes[self.selected];
+        if !note.any_selection() {
+            note.clear_all_selections();
         }
 
         // Focus-agnostic keys.
@@ -597,6 +624,7 @@ impl App {
                             .iter()
                             .find(|t| t.to_lowercase().contains(&input))
                             .cloned()
+                        && matched != self.notes[self.selected].tag_input
                     {
                         self.notes[self.selected].tag_input = matched;
                         self.notes[self.selected].tag_cursor = None;
@@ -698,9 +726,7 @@ impl App {
                         note.clear_title_selection();
                     }
                     _ => {
-                        if let Some(c) = ks.chars().next()
-                            && !c.is_control()
-                        {
+                        if let Some(c) = typed_char(ks) {
                             if note.has_title_selection() {
                                 note.delete_selected_title();
                             }
@@ -786,9 +812,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if let Some(c) = ks.chars().next()
-                                && !c.is_control()
-                            {
+                            if let Some(c) = typed_char(ks) {
                                 note.tag_input.push(c);
                                 note.tag_cursor = None; // typing deselects
                             }
@@ -820,6 +844,16 @@ impl App {
                             let byte_pos = char_idx_to_byte(&note.content, note.cursor - 1);
                             note.content.remove(byte_pos);
                             note.cursor = note.cursor.saturating_sub(1);
+                            self.mark_dirty();
+                        }
+                    }
+                    "delete" => {
+                        if note.has_content_selection() {
+                            note.delete_selected_content();
+                            self.mark_dirty();
+                        } else if note.cursor < char_len(&note.content) {
+                            let byte_pos = char_idx_to_byte(&note.content, note.cursor);
+                            note.content.remove(byte_pos);
                             self.mark_dirty();
                         }
                     }
@@ -926,9 +960,7 @@ impl App {
                         note.sel_end = Some(note.cursor);
                     }
                     _ => {
-                        if let Some(c) = ks.chars().next()
-                            && !c.is_control()
-                        {
+                        if let Some(c) = typed_char(ks) {
                             if note.has_content_selection() {
                                 note.delete_selected_content();
                             }
@@ -947,13 +979,17 @@ impl App {
 
     /// Process a crossterm mouse event and update application state.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        // Cancel delete/clear-tags confirmation on any mouse click.
-        if self.confirm_delete && matches!(mouse.kind, MouseEventKind::Down(_)) {
-            self.confirm_delete = false;
-            return;
-        }
-        if self.confirm_clear_tags && matches!(mouse.kind, MouseEventKind::Down(_)) {
-            self.confirm_clear_tags = false;
+        self.dispatch_mouse(mouse);
+        self.keep_selection_visible();
+    }
+
+    fn dispatch_mouse(&mut self, mouse: MouseEvent) {
+        // A click cancels a pending confirmation. Nothing else may move its target.
+        if self.confirm_delete || self.confirm_clear_tags {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.confirm_delete = false;
+                self.confirm_clear_tags = false;
+            }
             return;
         }
         // Ignore mouse events in input modes.
@@ -968,15 +1004,19 @@ impl App {
             self.handle_mouse_edit(mouse);
             return;
         }
+        // Mouse capture also reports plain movement, which must not close anything.
         if self.show_help {
-            self.show_help = false;
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.show_help = false;
+            }
             return;
         }
         if self.menu.visible {
             self.handle_menu_mouse(mouse);
-            return;
-        }
-        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+        } else if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
             self.handle_mouse_press(mouse);
         }
     }
@@ -986,7 +1026,10 @@ impl App {
         let my = mouse.row;
 
         // Info bar click at row h-2.
-        if self.height >= 2 && my == self.height - 2 {
+        if matches!(mouse.kind, MouseEventKind::Down(_))
+            && self.height >= 2
+            && my == self.height - 2
+        {
             self.handle_status_bar_click(mx);
             return;
         }
@@ -1030,8 +1073,8 @@ impl App {
         let now = Instant::now();
         let is_double = now.duration_since(self.last_click).as_millis() < 350
             && self.last_click_btn == Some(MouseButton::Left)
-            && abs_diff_u16(mx, self.last_click_x) <= 2
-            && abs_diff_u16(my, self.last_click_y) <= 2;
+            && mx.abs_diff(self.last_click_x) <= 2
+            && my.abs_diff(self.last_click_y) <= 2;
 
         self.last_click = now;
         self.last_click_btn = Some(MouseButton::Left);
@@ -1039,15 +1082,13 @@ impl App {
         self.last_click_y = my;
 
         // Click on tab bar (row 0): select. Double-click to enter edit.
+        let last_tab = self.last_tab.take();
         if my == 0 && self.count() > 0 {
-            if let Some(idx) = crate::ui::note_index_at_tab_x(self, mx) {
-                if self.selected < self.count() {
-                    self.notes[self.selected].editing = false;
-                }
-                self.selected = idx;
-                if is_double {
-                    self.toggle_edit();
-                }
+            // The first click may have scrolled the tabs, so don't hit-test the second.
+            if is_double && last_tab == Some(self.selected) {
+                self.toggle_edit();
+            } else if self.select_tab_at_x(mx) {
+                self.last_tab = Some(self.selected);
             }
             return;
         }
@@ -1144,6 +1185,8 @@ impl App {
         };
         self.notes.insert(0, note);
         self.selected = 0;
+        // An untagged note would be hidden by the filter.
+        self.filter_tag.clear();
         self.refresh_all_tags();
         self.mark_dirty();
     }
@@ -1204,11 +1247,11 @@ impl App {
         }
         self.show_overlay = !self.show_overlay;
         if self.show_overlay {
-            if self.selected < self.count() {
-                self.notes[self.selected].editing = true;
-                self.notes[self.selected].cursor = char_len(&self.notes[self.selected].content);
+            if !self.notes[self.selected].editing {
+                self.toggle_edit();
             }
-        } else if self.selected < self.count() {
+            self.edit_focus = EditFocus::Content;
+        } else {
             self.notes[self.selected].editing = false;
         }
     }
@@ -1240,18 +1283,27 @@ impl App {
         if self.selected >= self.count() {
             return;
         }
+        let note = &self.notes[self.selected];
         let text = match self.edit_focus {
-            EditFocus::Header => self.notes[self.selected].delete_selected_title(),
-            EditFocus::Content => self.notes[self.selected].delete_selected_content(),
+            EditFocus::Header => note.selected_title(),
+            EditFocus::Content => note.selected_text(),
             EditFocus::Tags => return,
         };
         if text.is_empty() {
             return;
         }
-        match copy_to_clipboard(&text) {
-            Ok(()) => self.mark_dirty(),
-            Err(e) => self.save_error = e,
+        // Delete only once the text is safely on the clipboard.
+        if let Err(e) = copy_to_clipboard(&text) {
+            self.save_error = e;
+            return;
         }
+        let note = &mut self.notes[self.selected];
+        if self.edit_focus == EditFocus::Header {
+            note.delete_selected_title();
+        } else {
+            note.delete_selected_content();
+        }
+        self.mark_dirty();
     }
 
     /// Paste text from the system clipboard at the cursor position.
@@ -1266,9 +1318,15 @@ impl App {
                 return;
             }
         };
-        // Allow any non-control Unicode character plus newline.
+        // Allow any non-control Unicode character plus newline; the title is a single line.
+        let title = self.edit_focus == EditFocus::Header;
         let filtered: String = text
             .chars()
+            .map(|c| match c {
+                '\t' => ' ',
+                '\n' if title => ' ',
+                c => c,
+            })
             .filter(|c| !c.is_control() || *c == '\n')
             .collect();
         if filtered.is_empty() {
@@ -1315,11 +1373,15 @@ impl App {
         {
             if self.selected < self.count() {
                 self.notes[self.selected].editing = false;
+                self.show_overlay = false;
             }
             return;
         }
 
         match mouse.kind {
+            // The overlay card is laid out differently; positioning is keyboard-only there.
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
+                if self.show_overlay => {}
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse_dragging = false;
                 self.mouse_edit_click(mx, my);
@@ -1359,59 +1421,37 @@ impl App {
         }
     }
 
-    /// Position cursor from a mouse click in the content area.
+    /// Position cursor from a mouse click on the card.
     fn mouse_edit_click(&mut self, mx: u16, my: u16) {
-        if self.selected >= self.count() {
+        let Some(hit) = crate::ui::card_hit(self, mx, my) else {
             return;
-        }
+        };
         let note = &mut self.notes[self.selected];
-
-        // Determine which section was clicked based on y-coordinate.
-        // Tab bar is row 0. Note card starts at row 1.
-        // With border: inner_y = 2. Without: inner_y = 1.
-        let has_border = note.border_style != "hidden" || note.editing;
-        let inner_y = if has_border { 2u16 } else { 1u16 };
-        // header starts at inner_y, header_sep at inner_y + 1, body at inner_y + 2.
-        let header_y = inner_y;
-        let body_y = inner_y + 2;
-
-        if my == header_y {
-            // Click in header area.
-            let rel_x = mx.saturating_sub(2) as usize;
-            let pos = rel_x.min(char_len(&note.title));
-            note.title_cursor = pos;
-            note.clear_title_selection();
-            self.edit_focus = EditFocus::Header;
-        } else if my >= body_y {
-            // Click in content body.
-            let line = (my - body_y) as usize;
-            let rel_x = mx.saturating_sub(2) as usize;
-            let pos = note.pos_to_cursor(line, rel_x);
-            note.cursor = pos;
-            note.clear_content_selection();
-            self.edit_focus = EditFocus::Content;
+        match hit {
+            CardHit::Title(pos) => {
+                note.title_cursor = pos;
+                note.clear_title_selection();
+                self.edit_focus = EditFocus::Header;
+            }
+            CardHit::Body { line, col } => {
+                note.cursor = note.pos_to_cursor(line, col);
+                note.clear_content_selection();
+                self.edit_focus = EditFocus::Content;
+            }
+            CardHit::Tags => self.edit_focus = EditFocus::Tags,
         }
     }
 
     /// Extend selection on mouse drag.
     fn mouse_edit_drag(&mut self, mx: u16, my: u16) {
-        if self.selected >= self.count() {
+        let Some(CardHit::Body { line, col }) = crate::ui::card_hit(self, mx, my) else {
             return;
-        }
+        };
         let note = &mut self.notes[self.selected];
-
-        let has_border = note.border_style != "hidden" || note.editing;
-        let inner_y = if has_border { 2u16 } else { 1u16 };
-        let body_y = inner_y + 2;
-
-        if my >= body_y {
-            let line = (my - body_y) as usize;
-            let rel_x = mx.saturating_sub(2) as usize;
-            let pos = note.pos_to_cursor(line, rel_x);
-            if pos != note.cursor {
-                note.cursor = pos;
-                note.sel_end = Some(pos);
-            }
+        let pos = note.pos_to_cursor(line, col);
+        if pos != note.cursor {
+            note.cursor = pos;
+            note.sel_end = Some(pos);
         }
     }
 
@@ -1435,26 +1475,30 @@ impl App {
         note.border_style = next.to_string();
     }
 
-    /// Select the previous note in the stack (wraps around).
+    /// Select the previous visible note (wraps around).
     pub fn select_prev(&mut self) {
-        if self.count() == 0 {
-            return;
-        }
-        if self.selected < self.count() {
-            self.notes[self.selected].editing = false;
-        }
-        self.selected = (self.selected + self.count() - 1) % self.count();
+        self.step_selection(false);
     }
 
-    /// Select the next note in the stack (wraps around).
+    /// Select the next visible note (wraps around).
     pub fn select_next(&mut self) {
-        if self.count() == 0 {
+        self.step_selection(true);
+    }
+
+    fn step_selection(&mut self, forward: bool) {
+        let visible = self.visible_note_indices();
+        if visible.is_empty() {
             return;
         }
-        if self.selected < self.count() {
-            self.notes[self.selected].editing = false;
+        if let Some(note) = self.notes.get_mut(self.selected) {
+            note.editing = false;
         }
-        self.selected = (self.selected + 1) % self.count();
+        let pos = visible
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
+        let step = if forward { 1 } else { visible.len() - 1 };
+        self.selected = visible[(pos + step) % visible.len()];
     }
 
     // ── Tags ─────────────────────────────────────────────────────────────────
@@ -1480,7 +1524,7 @@ impl App {
     /// Force an immediate save to disk if the board is dirty.
     pub fn flush_save(&mut self) {
         if self.dirty {
-            let data = SaveData::from_notes(&self.notes, self.theme_idx);
+            let data = self.to_save_data();
             match crate::persistence::save_board(&data, self.board_path.as_ref()) {
                 Ok(()) => {
                     self.dirty = false;
@@ -1569,6 +1613,17 @@ impl App {
             };
         }
         " n:new  d:del  e:edit  c:color  b:border  ←/→:navigate  T:filter  /:search  O:overlay  ?:help  ^R:theme  q:quit"
+    }
+}
+
+// ── Key helpers ───────────────────────────────────────────────────────────────
+
+/// The character a key string types. Named keys ("up") and chords ("^s") type nothing.
+fn typed_char(ks: &str) -> Option<char> {
+    let mut chars = ks.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(c),
+        _ => None,
     }
 }
 

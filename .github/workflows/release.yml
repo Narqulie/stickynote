@@ -77,7 +77,8 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           TAG="v${VERSION}"
           TARBALL_URL="https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz"
-          SHA256=$(curl -sL "$TARBALL_URL" | shasum -a 256 | cut -d' ' -f1)
+          set -o pipefail  # never publish the checksum of an error page
+          SHA256=$(curl -fsSL "$TARBALL_URL" | shasum -a 256 | cut -d' ' -f1)
 
           git clone --depth=1 \
             "https://x-access-token:${{ secrets.HOMEBREW_TAP_PAT }}@github.com/Narqulie/homebrew-stickynote.git" \
